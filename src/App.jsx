@@ -57,7 +57,9 @@ import {
   Images,
   Eraser,
   ListOrdered,
-  Crown
+  Crown,
+  AlertTriangle,
+  Info
 } from 'lucide-react';
 
 // --- CONFIGURAZIONE FIREBASE DELL'UTENTE ---
@@ -238,6 +240,11 @@ export default function App() {
   const [draftSort, setDraftSort] = useState('number');
   const [clearingChat, setClearingChat] = useState(false);
 
+  // Popup in stile app (al posto di alert/confirm/prompt del browser)
+  const [dialog, setDialog] = useState(null);
+  const [toast, setToast] = useState(null);
+  const toastTimerRef = useRef(null);
+
   // Puntate e chat
   const [chatText, setChatText] = useState('');
   const [customBid, setCustomBid] = useState('');
@@ -260,6 +267,23 @@ export default function App() {
         auctionConfig.allowedAdminEmails.includes(user.email.toLowerCase()))
     )
   );
+
+  const openDialog = (opts) =>
+    new Promise((resolve) => setDialog({ id: Date.now(), ...opts, resolve }));
+  const showAlert = (message, opts = {}) => openDialog({ kind: 'alert', message, ...opts });
+  const showConfirm = (message, opts = {}) => openDialog({ kind: 'confirm', message, ...opts });
+  const showPrompt = (message, opts = {}) => openDialog({ kind: 'prompt', message, ...opts });
+  const closeDialog = (value) => {
+    setDialog((current) => {
+      current?.resolve(value);
+      return null;
+    });
+  };
+  const showToast = (message, tone = 'error') => {
+    clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), message, tone });
+    toastTimerRef.current = setTimeout(() => setToast(null), 2800);
+  };
 
   // 1. Autenticazione iniziale automatica (trasparente per gli invitati/anziani)
   useEffect(() => {
@@ -625,7 +649,7 @@ export default function App() {
         createdAtMs: Date.now()
       });
     } catch (err) {
-      alert(err.message || 'Impossibile registrare la puntata');
+      showToast(err.message || 'Impossibile registrare la puntata');
     } finally {
       setBiddingBusy(false);
     }
@@ -654,7 +678,7 @@ export default function App() {
       const compressed = await compressImage(file);
       setNewImage(compressed);
     } catch {
-      alert('Errore nel caricamento della foto');
+      showAlert('Non sono riuscito a leggere questa foto. Prova con un\'altra.', { title: 'Foto non caricata', tone: 'error' });
     }
   };
 
@@ -786,7 +810,7 @@ export default function App() {
       }
       setBatchPhotos([]);
     } catch (err) {
-      alert('Errore durante il salvataggio di alcune foto: ' + (err.message || ''));
+      showAlert('Alcune foto non sono state salvate. Controlla la connessione e riprova.\n\n' + (err.message || ''), { title: 'Salvataggio non riuscito', tone: 'error' });
     } finally {
       setBatchProgress('');
       setBatchSaving(false);
@@ -820,17 +844,23 @@ export default function App() {
 
   const editLotNumber = async (item) => {
     if (!isAdmin) return;
-    const answer = window.prompt(`Nuovo numero di lotto per "${item.title}":`, item.lotNumber ?? '');
+    const answer = await showPrompt(`Scrivi il nuovo numero per "${item.title}".`, {
+      title: 'Numero di lotto',
+      defaultValue: item.lotNumber ?? '',
+      inputType: 'number',
+      confirmLabel: 'Salva'
+    });
     if (answer === null) return;
     const n = parseInt(answer, 10);
     if (isNaN(n) || n < 1) {
-      alert('Inserisci un numero valido (1, 2, 3...)');
+      showAlert('Inserisci un numero valido (1, 2, 3...)', { title: 'Numero non valido', tone: 'warning' });
       return;
     }
     const clash = items.find((it) => it.id !== item.id && it.lotNumber === n);
     if (clash) {
-      const ok = window.confirm(
-        `Il numero ${n} è già usato da "${clash.title}". Vuoi scambiare i due numeri?`
+      const ok = await showConfirm(
+        `Il numero ${n} è già usato da "${clash.title}". Vuoi scambiare i due numeri?`,
+        { title: 'Numero già usato', tone: 'warning', confirmLabel: 'Scambia' }
       );
       if (!ok) return;
       const batch = writeBatch(db);
@@ -845,7 +875,7 @@ export default function App() {
   const startAuctionForItem = async (item) => {
     if (!isAdmin) return;
     if (activeItem) {
-      alert("C'è già un articolo in asta! Chiudi o attendi la fine di quello attuale.");
+      showAlert("C'è già un regalo in asta. Aspetta che finisca o chiudilo dalla Cabina di Regia.", { title: 'Asta in corso', tone: 'warning' });
       return;
     }
     await updateDoc(doc(db, 'items', item.id), {
@@ -925,14 +955,19 @@ export default function App() {
   const handleRemoveCoAdmin = async (emailToRemove) => {
     if (!isAdmin) return;
     if (emailToRemove === (user?.email || '').toLowerCase()) {
-      alert('Non puoi rimuovere te stesso mentre sei collegato!');
+      showAlert('Non puoi rimuovere te stesso mentre sei collegato.', { title: 'Operazione non possibile', tone: 'warning' });
       return;
     }
     if (emailToRemove === (auctionConfig.adminEmail || '').toLowerCase()) {
-      alert("L'amministratore principale non può essere rimosso.");
+      showAlert("L'amministratore principale non può essere rimosso.", { title: 'Operazione non possibile', tone: 'warning' });
       return;
     }
-    if (!window.confirm(`Togliere i permessi di Battitore a ${emailToRemove}?`)) return;
+    const okRemove = await showConfirm(`${emailToRemove} non potrà più entrare nella Cabina di Regia.`, {
+      title: 'Togliere i permessi?',
+      tone: 'danger',
+      confirmLabel: 'Togli permessi'
+    });
+    if (!okRemove) return;
     const currentList = Array.isArray(auctionConfig.allowedAdminEmails)
       ? auctionConfig.allowedAdminEmails
       : [];
@@ -944,8 +979,9 @@ export default function App() {
   // --- SVUOTA CHAT (SOLO ADMIN) ---
   const handleClearChat = async () => {
     if (!isAdmin || clearingChat) return;
-    const ok = window.confirm(
-      'Vuoi svuotare la chat per TUTTI i partecipanti?\n\nI messaggi verranno cancellati definitivamente. Regali, offerte e riepilogo NON vengono toccati.'
+    const ok = await showConfirm(
+      'I messaggi verranno cancellati per tutti i partecipanti. Regali, offerte e riepilogo restano come sono.',
+      { title: 'Svuotare la chat?', tone: 'danger', confirmLabel: 'Svuota chat' }
     );
     if (!ok) return;
     setClearingChat(true);
@@ -958,7 +994,7 @@ export default function App() {
         createdAtMs: Date.now()
       });
     } catch (err) {
-      alert('Impossibile svuotare la chat: ' + (err.message || ''));
+      showAlert('Non sono riuscito a svuotare la chat. Riprova tra poco.\n\n' + (err.message || ''), { title: 'Errore', tone: 'error' });
     } finally {
       setClearingChat(false);
     }
@@ -966,8 +1002,9 @@ export default function App() {
 
   const handleResetTestSession = async () => {
     if (!isAdmin) return;
-    const ok = window.confirm(
-      'Vuoi cancellare tutti i messaggi di prova e riportare i regali allo stato iniziale nascosto?'
+    const ok = await showConfirm(
+      'Cancello tutti i messaggi e riporto tutti i regali nascosti, senza offerte. Da usare dopo le prove.',
+      { title: 'Azzerare le prove?', tone: 'danger', confirmLabel: 'Azzera tutto' }
     );
     if (!ok) return;
     await deleteWholeCollection('messages');
@@ -984,7 +1021,7 @@ export default function App() {
       );
       await batch.commit();
     }
-    alert('Prove azzerate! Tutti i regali sono tornati nascosti e la chat è pulita.');
+    showAlert('Tutti i regali sono tornati nascosti e la chat è pulita.', { title: 'Prove azzerate', tone: 'success' });
   };
 
   // --- CONDIVISIONE WHATSAPP ---
@@ -1083,6 +1120,8 @@ export default function App() {
             onClose={() => setShowAdminModal(false)}
           />
         )}
+        <AppDialog dialog={dialog} onClose={closeDialog} />
+        <AppToast toast={toast} />
       </div>
     );
   }
@@ -2000,8 +2039,13 @@ export default function App() {
                       Asta
                     </button>
                     <button
-                      onClick={() => {
-                        if (window.confirm(`Eliminare "${item.title}"?`)) deleteItem(item.id);
+                      onClick={async () => {
+                        const ok = await showConfirm(`"${item.title}" verrà eliminato definitivamente.`, {
+                          title: 'Eliminare il regalo?',
+                          tone: 'danger',
+                          confirmLabel: 'Elimina'
+                        });
+                        if (ok) deleteItem(item.id);
                       }}
                       className="p-1.5 text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
                       title="Elimina"
@@ -2063,6 +2107,115 @@ export default function App() {
           onClose={() => setShowAdminModal(false)}
         />
       )}
+      <AppDialog dialog={dialog} onClose={closeDialog} />
+      <AppToast toast={toast} />
+    </div>
+  );
+}
+
+// ============================================================================
+// POPUP IN STILE APP
+// ============================================================================
+const DIALOG_TONES = {
+  info: { Icon: Info, circle: 'bg-sky-100 text-sky-600', button: 'bg-emerald-600 hover:bg-emerald-700' },
+  success: { Icon: CheckCircle2, circle: 'bg-emerald-100 text-emerald-600', button: 'bg-emerald-600 hover:bg-emerald-700' },
+  warning: { Icon: AlertTriangle, circle: 'bg-amber-100 text-amber-600', button: 'bg-amber-500 hover:bg-amber-600' },
+  danger: { Icon: Trash2, circle: 'bg-red-100 text-red-600', button: 'bg-red-600 hover:bg-red-700' },
+  error: { Icon: AlertTriangle, circle: 'bg-red-100 text-red-600', button: 'bg-red-600 hover:bg-red-700' }
+};
+
+function AppDialog({ dialog, onClose }) {
+  const [value, setValue] = useState('');
+
+  useEffect(() => {
+    if (dialog?.kind === 'prompt') setValue(String(dialog.defaultValue ?? ''));
+  }, [dialog?.id]);
+
+  if (!dialog) return null;
+
+  const tone = DIALOG_TONES[dialog.tone] || DIALOG_TONES.info;
+  const { Icon } = tone;
+  const isAlert = dialog.kind === 'alert';
+  const isPrompt = dialog.kind === 'prompt';
+  const cancelValue = isPrompt ? null : false;
+  const confirm = () => onClose(isPrompt ? value : true);
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-3 bg-black/55 backdrop-blur-[2px] app-fade-in"
+      onClick={() => onClose(isAlert ? true : cancelValue)}
+    >
+      <div
+        className="w-full max-w-sm bg-white rounded-3xl shadow-2xl p-5 text-center app-pop-in"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={`w-14 h-14 mx-auto rounded-full flex items-center justify-center ${tone.circle}`}>
+          <Icon className="w-7 h-7" />
+        </div>
+        {dialog.title && (
+          <h3 className="mt-3 text-lg font-extrabold text-slate-900 leading-tight">{dialog.title}</h3>
+        )}
+        {dialog.message && (
+          <p className="mt-1.5 text-sm text-slate-600 leading-relaxed whitespace-pre-line">{dialog.message}</p>
+        )}
+
+        {isPrompt && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              confirm();
+            }}
+          >
+            <input
+              autoFocus
+              type={dialog.inputType || 'text'}
+              inputMode={dialog.inputType === 'number' ? 'numeric' : undefined}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              className="mt-4 w-full text-center text-2xl font-black px-4 py-3 rounded-2xl border-2 border-slate-200 focus:border-emerald-500 focus:outline-none bg-slate-50"
+            />
+          </form>
+        )}
+
+        <div className={`mt-5 grid gap-2 ${isAlert ? 'grid-cols-1' : 'grid-cols-2'}`}>
+          {!isAlert && (
+            <button
+              onClick={() => onClose(cancelValue)}
+              className="py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-sm cursor-pointer"
+            >
+              {dialog.cancelLabel || 'Annulla'}
+            </button>
+          )}
+          <button
+            autoFocus={!isPrompt}
+            onClick={confirm}
+            className={`py-3 rounded-2xl text-white font-extrabold text-sm shadow cursor-pointer ${tone.button}`}
+          >
+            {dialog.confirmLabel || (isAlert ? 'Ho capito' : 'Conferma')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AppToast({ toast }) {
+  if (!toast) return null;
+  const styles =
+    toast.tone === 'success'
+      ? 'bg-emerald-600 text-white'
+      : toast.tone === 'info'
+      ? 'bg-slate-800 text-white'
+      : 'bg-red-600 text-white';
+  return (
+    <div className="fixed top-3 inset-x-0 z-[70] flex justify-center px-3 pointer-events-none">
+      <div
+        key={toast.id}
+        className={`max-w-sm w-full rounded-2xl px-4 py-3 shadow-2xl font-bold text-sm flex items-center gap-2 app-slide-down ${styles}`}
+      >
+        <AlertTriangle className="w-5 h-5 shrink-0" />
+        <span className="leading-snug">{toast.message}</span>
+      </div>
     </div>
   );
 }
