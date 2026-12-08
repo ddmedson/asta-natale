@@ -23,7 +23,9 @@ import {
   orderBy,
   limit,
   runTransaction,
-  serverTimestamp
+  serverTimestamp,
+  getDocs,
+  writeBatch
 } from 'firebase/firestore';
 import confetti from 'canvas-confetti';
 import {
@@ -48,7 +50,14 @@ import {
   ShieldCheck,
   X,
   LogOut,
-  RotateCcw
+  RotateCcw,
+  UserPlus,
+  ArrowUp,
+  ArrowDown,
+  Images,
+  Eraser,
+  ListOrdered,
+  Crown
 } from 'lucide-react';
 
 // --- CONFIGURAZIONE FIREBASE DELL'UTENTE ---
@@ -144,6 +153,22 @@ const compressImage = (file) => {
   });
 };
 
+// Cancella tutti i documenti di una collezione a blocchi (limite Firestore: 500 operazioni per batch)
+const deleteWholeCollection = async (collectionName) => {
+  const snap = await getDocs(collection(db, collectionName));
+  const docs = snap.docs;
+  for (let i = 0; i < docs.length; i += 400) {
+    const batch = writeBatch(db);
+    docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+  return docs.length;
+};
+
+// Ordinamento "naturale" dei nomi file (IMG_2 prima di IMG_10)
+const naturalCompare = (a, b) =>
+  String(a || '').localeCompare(String(b || ''), 'it', { numeric: true, sensitivity: 'base' });
+
 const DEMO_ITEMS = [
   {
     title: 'Cesto Natalizio Artigianale Deluxe',
@@ -178,10 +203,12 @@ export default function App() {
   const [auctionConfig, setAuctionConfig] = useState({
     adminUid: null,
     adminEmail: null,
+    allowedAdminEmails: [],
     timerSeconds: 5,
     charityName: 'Beneficenza di Natale',
     showFinalSummary: false
   });
+  const [coAdminEmailInput, setCoAdminEmailInput] = useState('');
   const [items, setItems] = useState([]);
   const [messages, setMessages] = useState([]);
 
@@ -199,6 +226,18 @@ export default function App() {
   const [newImage, setNewImage] = useState('');
   const [uploadingItem, setUploadingItem] = useState(false);
 
+  // Caricamento multiplo foto (Regia)
+  const [batchPhotos, setBatchPhotos] = useState([]); // [{ key, dataUrl, fileName, uploadIndex, title, basePrice }]
+  const [batchBasePrice, setBatchBasePrice] = useState('5');
+  const [batchReading, setBatchReading] = useState(false);
+  const [batchSaving, setBatchSaving] = useState(false);
+  const [batchProgress, setBatchProgress] = useState('');
+  const uploadCounterRef = useRef(0);
+
+  // Ordine della lista dei regali in attesa: 'number' (N° lotto) | 'upload' (ordine di caricamento)
+  const [draftSort, setDraftSort] = useState('number');
+  const [clearingChat, setClearingChat] = useState(false);
+
   // Puntate e chat
   const [chatText, setChatText] = useState('');
   const [customBid, setCustomBid] = useState('');
@@ -214,8 +253,12 @@ export default function App() {
   const isAdmin = Boolean(
     user &&
     !user.isAnonymous &&
-    auctionConfig.adminUid &&
-    user.uid === auctionConfig.adminUid
+    (
+      (auctionConfig.adminUid && user.uid === auctionConfig.adminUid) ||
+      (user.email &&
+        Array.isArray(auctionConfig.allowedAdminEmails) &&
+        auctionConfig.allowedAdminEmails.includes(user.email.toLowerCase()))
+    )
   );
 
   // 1. Autenticazione iniziale automatica (trasparente per gli invitati/anziani)
@@ -261,6 +304,7 @@ export default function App() {
         setDoc(configRef, {
           adminUid: null,
           adminEmail: null,
+          allowedAdminEmails: [],
           timerSeconds: 5,
           charityName: 'Raccolta Fondi di Natale',
           showFinalSummary: false
@@ -274,9 +318,10 @@ export default function App() {
       setItems(list);
     });
 
-    const msgQuery = query(collection(db, 'messages'), orderBy('createdAtMs', 'asc'), limit(150));
+    // Prende gli ULTIMI 150 messaggi (prima venivano presi i primi 150 e i nuovi sparivano)
+    const msgQuery = query(collection(db, 'messages'), orderBy('createdAtMs', 'desc'), limit(150));
     const unsubMsgs = onSnapshot(msgQuery, (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() })).reverse();
       setMessages(list);
       setTimeout(() => {
         chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -293,6 +338,18 @@ export default function App() {
   const activeItem = items.find((i) => i.status === 'active') || null;
   const soldItems = items.filter((i) => i.status === 'sold');
   const draftItems = items.filter((i) => i.status === 'draft');
+
+  // Numerazione lotti
+  const maxLotNumber = items.reduce(
+    (max, it) => (typeof it.lotNumber === 'number' && it.lotNumber > max ? it.lotNumber : max),
+    0
+  );
+  const nextLotNumber = maxLotNumber + 1;
+  const lotSortValue = (it) => (typeof it.lotNumber === 'number' ? it.lotNumber : Number.MAX_SAFE_INTEGER);
+  const draftItemsSorted =
+    draftSort === 'number'
+      ? [...draftItems].sort((a, b) => lotSortValue(a) - lotSortValue(b) || (a.createdAt || 0) - (b.createdAt || 0))
+      : [...draftItems].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 
   // Festeggia quando un oggetto passa a "sold"
   useEffect(() => {
@@ -392,26 +449,37 @@ export default function App() {
     setHasJoined(true);
   };
 
-  // --- REGISTRAZIONE / LOGIN UNICO AMMINISTRATORE ---
+  // --- REGISTRAZIONE / LOGIN AMMINISTRATORE E COLLABORATORI NOMINATI ---
   const claimOrVerifyAdmin = async (loggedUser) => {
     const configRef = doc(db, 'config', 'main');
     let allowed = false;
+    const emailLower = (loggedUser.email || '').toLowerCase();
+
     await runTransaction(db, async (transaction) => {
       const snap = await transaction.get(configRef);
       const data = snap.exists() ? snap.data() : {};
+      const invitedList = Array.isArray(data.allowedAdminEmails) ? data.allowedAdminEmails : [];
+
       if (!data.adminUid) {
-        // Nessun amministratore registrato: il primo che si registra sigilla il posto!
+        // Nessun amministratore registrato: il primo che entra diventa Admin principale
+        const updatedList = emailLower && !invitedList.includes(emailLower)
+          ? [...invitedList, emailLower]
+          : invitedList;
         transaction.set(
           configRef,
           {
             ...data,
             adminUid: loggedUser.uid,
-            adminEmail: loggedUser.email || 'Amministratore'
+            adminEmail: loggedUser.email || 'Amministratore',
+            allowedAdminEmails: updatedList
           },
           { merge: true }
         );
         allowed = true;
-      } else if (data.adminUid === loggedUser.uid) {
+      } else if (
+        data.adminUid === loggedUser.uid ||
+        (emailLower && invitedList.includes(emailLower))
+      ) {
         allowed = true;
       } else {
         allowed = false;
@@ -421,7 +489,7 @@ export default function App() {
     if (!allowed) {
       await signOut(auth);
       await signInAnonymously(auth);
-      throw new Error('ACCESSO NEGATO: Esiste già un Amministratore registrato per questa asta.');
+      throw new Error('ACCESSO NEGATO: Questa email non è autorizzata come Battitore/Amministratore.');
     }
   };
 
@@ -431,20 +499,25 @@ export default function App() {
     setAdminAuthLoading(true);
     try {
       let cred;
-      if (!auctionConfig.adminUid) {
-        // Primo accesso in assoluto: registra l'unico amministratore ( o accedi se già esistente in Auth )
+      const cleanEmail = adminEmailInput.trim().toLowerCase();
+      const isPreAuthorized =
+        Array.isArray(auctionConfig.allowedAdminEmails) &&
+        auctionConfig.allowedAdminEmails.includes(cleanEmail);
+
+      if (!auctionConfig.adminUid || isPreAuthorized) {
+        // Primo admin oppure secondo amministratore nominato: crea l'account al primo accesso o fai login
         try {
-          cred = await createUserWithEmailAndPassword(auth, adminEmailInput.trim(), adminPassInput);
+          cred = await createUserWithEmailAndPassword(auth, cleanEmail, adminPassInput);
         } catch (err) {
           if (err.code === 'auth/email-already-in-use') {
-            cred = await signInWithEmailAndPassword(auth, adminEmailInput.trim(), adminPassInput);
+            cred = await signInWithEmailAndPassword(auth, cleanEmail, adminPassInput);
           } else {
             throw err;
           }
         }
       } else {
-        // Admin già sigillato: consenti SOLO il login
-        cred = await signInWithEmailAndPassword(auth, adminEmailInput.trim(), adminPassInput);
+        // Non in lista: consenti solo login se era già il primo admin
+        cred = await signInWithEmailAndPassword(auth, cleanEmail, adminPassInput);
       }
 
       await claimOrVerifyAdmin(cred.user);
@@ -603,6 +676,7 @@ export default function App() {
         highestBidderName: null,
         bidCount: 0,
         expiresAtMs: null,
+        lotNumber: nextLotNumber,
         createdAt: Date.now()
       });
       setNewTitle('');
@@ -616,6 +690,7 @@ export default function App() {
 
   const loadDemoItems = async () => {
     if (!isAdmin) return;
+    let n = nextLotNumber;
     for (const item of DEMO_ITEMS) {
       await addDoc(collection(db, 'items'), {
         ...item,
@@ -624,9 +699,147 @@ export default function App() {
         highestBidderName: null,
         bidCount: 0,
         expiresAtMs: null,
+        lotNumber: n++,
         createdAt: Date.now() + Math.random()
       });
     }
+  };
+
+  // --- CARICAMENTO MULTIPLO FOTO ---
+  const handleBatchSelect = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = ''; // permette di riselezionare gli stessi file
+    if (files.length === 0) return;
+    setBatchReading(true);
+    const added = [];
+    // Una foto alla volta: sui telefoni comprimerle tutte insieme può bloccare il browser
+    for (let i = 0; i < files.length; i++) {
+      setBatchProgress(`Preparo foto ${i + 1} di ${files.length}...`);
+      try {
+        const dataUrl = await compressImage(files[i]);
+        uploadCounterRef.current += 1;
+        added.push({
+          key: `${Date.now()}_${uploadCounterRef.current}`,
+          dataUrl,
+          fileName: files[i].name || '',
+          uploadIndex: uploadCounterRef.current,
+          title: '',
+          basePrice: batchBasePrice
+        });
+      } catch {
+        // foto illeggibile: la salto
+      }
+    }
+    setBatchPhotos((prev) => [...prev, ...added]);
+    setBatchProgress('');
+    setBatchReading(false);
+  };
+
+  const sortBatchByUpload = () =>
+    setBatchPhotos((prev) => [...prev].sort((a, b) => a.uploadIndex - b.uploadIndex));
+
+  const sortBatchByFileNumber = () =>
+    setBatchPhotos((prev) => [...prev].sort((a, b) => naturalCompare(a.fileName, b.fileName)));
+
+  const moveBatchPhoto = (index, dir) => {
+    setBatchPhotos((prev) => {
+      const j = index + dir;
+      if (j < 0 || j >= prev.length) return prev;
+      const list = [...prev];
+      [list[index], list[j]] = [list[j], list[index]];
+      return list;
+    });
+  };
+
+  const updateBatchPhoto = (key, field, value) =>
+    setBatchPhotos((prev) => prev.map((p) => (p.key === key ? { ...p, [field]: value } : p)));
+
+  const removeBatchPhoto = (key) => setBatchPhotos((prev) => prev.filter((p) => p.key !== key));
+
+  const applyBasePriceToAll = () =>
+    setBatchPhotos((prev) => prev.map((p) => ({ ...p, basePrice: batchBasePrice })));
+
+  const saveBatchPhotos = async () => {
+    if (!isAdmin || batchPhotos.length === 0) return;
+    setBatchSaving(true);
+    const startNumber = nextLotNumber;
+    const now = Date.now();
+    try {
+      for (let i = 0; i < batchPhotos.length; i++) {
+        const p = batchPhotos[i];
+        const lot = startNumber + i;
+        const base = Math.max(1, Number(p.basePrice) || Number(batchBasePrice) || 1);
+        setBatchProgress(`Salvo regalo ${i + 1} di ${batchPhotos.length}...`);
+        await addDoc(collection(db, 'items'), {
+          title: p.title.trim() || `Lotto N° ${lot}`,
+          description: '',
+          basePrice: base,
+          currentBid: base,
+          imageUrl: p.dataUrl,
+          status: 'draft',
+          highestBidderName: null,
+          bidCount: 0,
+          expiresAtMs: null,
+          lotNumber: lot,
+          createdAt: now + i // mantiene l'ordine anche in "ordine di caricamento"
+        });
+      }
+      setBatchPhotos([]);
+    } catch (err) {
+      alert('Errore durante il salvataggio di alcune foto: ' + (err.message || ''));
+    } finally {
+      setBatchProgress('');
+      setBatchSaving(false);
+    }
+  };
+
+  // --- ORDINAMENTO LISTA REGALI IN ATTESA ---
+  // Sposta un regalo su/giù scambiando i numeri di lotto
+  const moveDraftItem = async (index, dir) => {
+    if (!isAdmin) return;
+    const current = [...draftItemsSorted];
+    const j = index + dir;
+    if (j < 0 || j >= current.length) return;
+    const reordered = [...current];
+    [reordered[index], reordered[j]] = [reordered[j], reordered[index]];
+
+    // Riuso i numeri già presenti (in ordine crescente), aggiungendo quelli mancanti
+    const nums = current
+      .map((it) => it.lotNumber)
+      .filter((n) => typeof n === 'number')
+      .sort((a, b) => a - b);
+    let extra = nextLotNumber;
+    while (nums.length < reordered.length) nums.push(extra++);
+
+    const batch = writeBatch(db);
+    reordered.forEach((it, k) => {
+      if (it.lotNumber !== nums[k]) batch.update(doc(db, 'items', it.id), { lotNumber: nums[k] });
+    });
+    await batch.commit();
+  };
+
+  const editLotNumber = async (item) => {
+    if (!isAdmin) return;
+    const answer = window.prompt(`Nuovo numero di lotto per "${item.title}":`, item.lotNumber ?? '');
+    if (answer === null) return;
+    const n = parseInt(answer, 10);
+    if (isNaN(n) || n < 1) {
+      alert('Inserisci un numero valido (1, 2, 3...)');
+      return;
+    }
+    const clash = items.find((it) => it.id !== item.id && it.lotNumber === n);
+    if (clash) {
+      const ok = window.confirm(
+        `Il numero ${n} è già usato da "${clash.title}". Vuoi scambiare i due numeri?`
+      );
+      if (!ok) return;
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'items', clash.id), { lotNumber: item.lotNumber ?? null });
+      batch.update(doc(db, 'items', item.id), { lotNumber: n });
+      await batch.commit();
+      return;
+    }
+    await updateDoc(doc(db, 'items', item.id), { lotNumber: n });
   };
 
   const startAuctionForItem = async (item) => {
@@ -691,6 +904,87 @@ export default function App() {
   const updateTimerDuration = async (sec) => {
     if (!isAdmin) return;
     await updateDoc(doc(db, 'config', 'main'), { timerSeconds: sec });
+  };
+
+  const handleAddCoAdmin = async (e) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const clean = coAdminEmailInput.trim().toLowerCase();
+    if (!clean || !clean.includes('@')) return;
+    const currentList = Array.isArray(auctionConfig.allowedAdminEmails)
+      ? auctionConfig.allowedAdminEmails
+      : [];
+    if (!currentList.includes(clean)) {
+      await updateDoc(doc(db, 'config', 'main'), {
+        allowedAdminEmails: [...currentList, clean]
+      });
+    }
+    setCoAdminEmailInput('');
+  };
+
+  const handleRemoveCoAdmin = async (emailToRemove) => {
+    if (!isAdmin) return;
+    if (emailToRemove === (user?.email || '').toLowerCase()) {
+      alert('Non puoi rimuovere te stesso mentre sei collegato!');
+      return;
+    }
+    if (emailToRemove === (auctionConfig.adminEmail || '').toLowerCase()) {
+      alert("L'amministratore principale non può essere rimosso.");
+      return;
+    }
+    if (!window.confirm(`Togliere i permessi di Battitore a ${emailToRemove}?`)) return;
+    const currentList = Array.isArray(auctionConfig.allowedAdminEmails)
+      ? auctionConfig.allowedAdminEmails
+      : [];
+    await updateDoc(doc(db, 'config', 'main'), {
+      allowedAdminEmails: currentList.filter((em) => em !== emailToRemove)
+    });
+  };
+
+  // --- SVUOTA CHAT (SOLO ADMIN) ---
+  const handleClearChat = async () => {
+    if (!isAdmin || clearingChat) return;
+    const ok = window.confirm(
+      'Vuoi svuotare la chat per TUTTI i partecipanti?\n\nI messaggi verranno cancellati definitivamente. Regali, offerte e riepilogo NON vengono toccati.'
+    );
+    if (!ok) return;
+    setClearingChat(true);
+    try {
+      await deleteWholeCollection('messages');
+      await addDoc(collection(db, 'messages'), {
+        type: 'system',
+        text: '🧹 La chat è stata svuotata dal Battitore.',
+        senderName: 'Battitore',
+        createdAtMs: Date.now()
+      });
+    } catch (err) {
+      alert('Impossibile svuotare la chat: ' + (err.message || ''));
+    } finally {
+      setClearingChat(false);
+    }
+  };
+
+  const handleResetTestSession = async () => {
+    if (!isAdmin) return;
+    const ok = window.confirm(
+      'Vuoi cancellare tutti i messaggi di prova e riportare i regali allo stato iniziale nascosto?'
+    );
+    if (!ok) return;
+    await deleteWholeCollection('messages');
+    for (let i = 0; i < items.length; i += 400) {
+      const batch = writeBatch(db);
+      items.slice(i, i + 400).forEach((it) =>
+        batch.update(doc(db, 'items', it.id), {
+          status: 'draft',
+          currentBid: it.basePrice,
+          highestBidderName: null,
+          bidCount: 0,
+          expiresAtMs: null
+        })
+      );
+      await batch.commit();
+    }
+    alert('Prove azzerate! Tutti i regali sono tornati nascosti e la chat è pulita.');
   };
 
   // --- CONDIVISIONE WHATSAPP ---
@@ -901,6 +1195,11 @@ export default function App() {
                     <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-red-100 text-red-700">
                       🔴 In Asta Ora
                     </span>
+                    {typeof activeItem.lotNumber === 'number' && (
+                      <span className="inline-block ml-1 text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-800 text-white">
+                        Lotto N° {activeItem.lotNumber}
+                      </span>
+                    )}
                     <h2 className="font-extrabold text-slate-900 text-base leading-snug truncate mt-0.5">
                       {activeItem.title}
                     </h2>
@@ -1028,6 +1327,19 @@ export default function App() {
             className="flex-1 overflow-y-auto p-3 space-y-2"
             style={{ backgroundColor: '#efeae2' }}
           >
+            {isAdmin && messages.length > 0 && (
+              <div className="flex justify-center">
+                <button
+                  onClick={handleClearChat}
+                  disabled={clearingChat}
+                  className="text-[11px] font-extrabold bg-white/90 hover:bg-white border border-red-200 text-red-700 px-3 py-1 rounded-full shadow-xs flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <Eraser className="w-3.5 h-3.5" />
+                  {clearingChat ? 'Svuoto la chat...' : 'Svuota chat (solo Battitore)'}
+                </button>
+              </div>
+            )}
+
             {messages.length === 0 && (
               <div className="text-center text-xs text-slate-500 bg-white/80 rounded-xl py-2 px-3 mx-auto max-w-xs shadow-sm">
                 👋 Benvenuti nella chat dell'Asta di Natale! Scrivete pure qui sotto.
@@ -1182,26 +1494,102 @@ export default function App() {
       )}
 
       {/* ===================================================================== */}
-      {/* TAB 3: CABINA DI REGIA PRIVATA (VISIBILE SOLO ALL'UNICO ADMIN)        */}
+      {/* TAB 3: CABINA DI REGIA PRIVATA (VISIBILE SOLO AGLI AMMINISTRATORI)    */}
       {/* ===================================================================== */}
       {activeTab === 'regia' && isAdmin && (
         <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50">
-          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 flex items-center justify-between">
-            <div>
-              <p className="text-xs font-extrabold text-amber-950">
-                🔒 Cabina di Regia Sigillata
-              </p>
-              <p className="text-[11px] text-amber-800">
-                Admin unico: {auctionConfig.adminEmail}
-              </p>
+          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-amber-950">
+                  🔒 Cabina di Regia Protetta
+                </p>
+                <p className="text-[11px] text-amber-800 truncate">
+                  Collegato come: {user?.email || auctionConfig.adminEmail}
+                </p>
+              </div>
+              <button
+                onClick={handleAdminLogout}
+                className="text-xs bg-white border border-amber-300 px-2.5 py-1.5 rounded-xl font-bold text-slate-700 flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Esci
+              </button>
             </div>
-            <button
-              onClick={handleAdminLogout}
-              className="text-xs bg-white border border-amber-300 px-2.5 py-1.5 rounded-xl font-bold text-slate-700 flex items-center gap-1"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Esci
-            </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={handleClearChat}
+                disabled={clearingChat}
+                title="Cancella tutti i messaggi della chat per tutti"
+                className="text-xs bg-white hover:bg-red-50 border border-red-300 px-2.5 py-2 rounded-xl font-extrabold text-red-700 flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                {clearingChat ? 'Svuoto...' : `Svuota Chat (${messages.length})`}
+              </button>
+              <button
+                onClick={handleResetTestSession}
+                title="Pulisci chat e riporta i regali nascosti dopo le prove"
+                className="text-xs bg-amber-200/80 hover:bg-amber-300 px-2.5 py-2 rounded-xl font-extrabold text-amber-950 flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Azzera Prove
+              </button>
+            </div>
+          </div>
+
+          {/* GESTIONE AMMINISTRATORI / NOMINA UN ALTRO BATTITORE */}
+          <div className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs space-y-2.5">
+            <label className="block text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
+              <UserPlus className="w-4 h-4 text-emerald-600" />
+              Nomina un altro Amministratore / Battitore
+            </label>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Inserisci l'email della persona che gestirà l'asta: potrà cliccare sul lucchetto 🔒 ed entrare con la sua email (scegliendo la sua password al primo accesso o usando Google).
+            </p>
+            <form onSubmit={handleAddCoAdmin} className="flex gap-1.5">
+              <input
+                type="email"
+                required
+                placeholder="email.battitore@gmail.com"
+                value={coAdminEmailInput}
+                onChange={(e) => setCoAdminEmailInput(e.target.value)}
+                className="flex-1 text-xs px-3 py-2 rounded-xl border border-slate-300"
+              />
+              <button
+                type="submit"
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs cursor-pointer"
+              >
+                Autorizza
+              </button>
+            </form>
+
+            {Array.isArray(auctionConfig.allowedAdminEmails) &&
+              auctionConfig.allowedAdminEmails.length > 0 && (
+                <div className="pt-1 flex flex-wrap gap-1.5">
+                  {auctionConfig.allowedAdminEmails.map((em) => (
+                    <span
+                      key={em}
+                      className="inline-flex items-center gap-1.5 bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold px-2.5 py-1 rounded-full"
+                    >
+                      {em === (auctionConfig.adminEmail || '').toLowerCase() && (
+                        <Crown className="w-3 h-3 text-amber-500" title="Amministratore principale" />
+                      )}
+                      {em}
+                      {em !== (user?.email || '').toLowerCase() &&
+                        em !== (auctionConfig.adminEmail || '').toLowerCase() && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCoAdmin(em)}
+                          className="text-red-500 hover:text-red-700 font-black cursor-pointer"
+                          title="Rimuovi permesso"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
           </div>
 
           {/* SELETTORE DURATA TIMER */}
@@ -1248,6 +1636,168 @@ export default function App() {
             </div>
           )}
 
+          {/* CARICAMENTO MULTIPLO: TANTE FOTO IN UNA VOLTA */}
+          <div className="bg-white rounded-2xl p-4 border-2 border-emerald-300 shadow-xs space-y-3">
+            <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-1.5">
+              <Images className="w-4 h-4 text-emerald-600" />
+              Carica Tante Foto Insieme
+            </h3>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Seleziona tutte le foto dalla galleria: ogni foto diventa un regalo nascosto con il suo
+              numero di lotto. Prima di salvare puoi riordinarle, dare un nome e cambiare la base d'asta.
+            </p>
+
+            <div className="flex gap-2 items-end">
+              <div className="w-1/3">
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">Base (€)</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={batchBasePrice}
+                  onChange={(e) => setBatchBasePrice(e.target.value)}
+                  className="w-full text-sm px-3 py-2 rounded-xl border border-slate-300 font-bold"
+                />
+              </div>
+              <label
+                className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border-2 border-dashed border-emerald-500 bg-emerald-50 text-emerald-800 text-xs font-extrabold cursor-pointer ${
+                  batchReading || batchSaving ? 'opacity-50 pointer-events-none' : ''
+                }`}
+              >
+                <Images className="w-4 h-4" />
+                {batchPhotos.length > 0 ? 'Aggiungi altre foto' : 'Scegli più foto'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={handleBatchSelect}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {batchProgress && (
+              <p className="text-xs font-bold text-emerald-700 animate-pulse">{batchProgress}</p>
+            )}
+
+            {batchPhotos.length > 0 && (
+              <>
+                <div className="flex flex-wrap gap-1.5 items-center">
+                  <span className="text-[11px] font-bold text-slate-500 mr-1">Ordina:</span>
+                  <button
+                    type="button"
+                    onClick={sortBatchByUpload}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Ordine di caricamento
+                  </button>
+                  <button
+                    type="button"
+                    onClick={sortBatchByFileNumber}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Per numero (nome foto)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={applyBasePriceToAll}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full border border-emerald-300 bg-emerald-50 text-emerald-800 cursor-pointer"
+                  >
+                    Base {batchBasePrice || 1}€ a tutte
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-[420px] overflow-y-auto pr-0.5">
+                  {batchPhotos.map((p, idx) => (
+                    <div
+                      key={p.key}
+                      className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl p-2"
+                    >
+                      <div className="relative shrink-0">
+                        <img
+                          src={p.dataUrl}
+                          alt={p.fileName}
+                          className="w-14 h-14 rounded-lg object-cover"
+                        />
+                        <span className="absolute -top-1.5 -left-1.5 bg-slate-800 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full">
+                          N°{nextLotNumber + idx}
+                        </span>
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <input
+                          type="text"
+                          placeholder={`Lotto N° ${nextLotNumber + idx}`}
+                          value={p.title}
+                          onChange={(e) => updateBatchPhoto(p.key, 'title', e.target.value)}
+                          className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-300"
+                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="1"
+                            value={p.basePrice}
+                            onChange={(e) => updateBatchPhoto(p.key, 'basePrice', e.target.value)}
+                            className="w-16 text-xs px-2 py-1 rounded-lg border border-slate-300 font-bold"
+                          />
+                          <span className="text-[11px] text-slate-500">€</span>
+                          <span className="text-[10px] text-slate-400 truncate ml-1">{p.fileName}</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => moveBatchPhoto(idx, -1)}
+                          disabled={idx === 0}
+                          className="p-1 rounded-md bg-white border border-slate-200 disabled:opacity-30 cursor-pointer"
+                          title="Sposta su"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveBatchPhoto(idx, 1)}
+                          disabled={idx === batchPhotos.length - 1}
+                          className="p-1 rounded-md bg-white border border-slate-200 disabled:opacity-30 cursor-pointer"
+                          title="Sposta giù"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeBatchPhoto(p.key)}
+                        className="p-1.5 text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
+                        title="Togli questa foto"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBatchPhotos([])}
+                    disabled={batchSaving}
+                    className="px-3 py-2.5 rounded-xl border border-slate-300 text-slate-600 font-bold text-xs cursor-pointer"
+                  >
+                    Annulla
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveBatchPhotos}
+                    disabled={batchSaving || batchReading}
+                    className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-extrabold text-sm shadow cursor-pointer"
+                  >
+                    {batchSaving
+                      ? 'Salvataggio in corso...'
+                      : `Salva ${batchPhotos.length} regali (N° ${nextLotNumber}–${nextLotNumber + batchPhotos.length - 1}) 📥`}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
           {/* CARICA NUOVO ARTICOLO (NASCOSTO AGLI INVITATI) */}
           <form
             onSubmit={handleAddItem}
@@ -1256,7 +1806,7 @@ export default function App() {
             <div className="flex items-center justify-between">
               <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-1.5">
                 <Plus className="w-4 h-4 text-emerald-600" />
-                Carica Nuovo Regalo (Nascosto)
+                Carica un Solo Regalo (Nascosto)
               </h3>
               {items.length === 0 && (
                 <button
@@ -1338,24 +1888,100 @@ export default function App() {
           {/* LISTA ARTICOLI NASCOSTI PRONTI DA MANDARE IN ASTA */}
           <div>
             <h3 className="font-extrabold text-slate-800 text-sm mb-2">
-              🎁 Regali in Attesa (Visibili SOLO a te: {draftItems.length})
+              🎁 Regali in Attesa (Visibili SOLO agli amministratori: {draftItems.length})
             </h3>
+
+            {draftItems.length > 0 && (
+              <div className="mb-2 space-y-2">
+                <div className="grid grid-cols-2 gap-1 bg-slate-200 p-1 rounded-xl text-[11px] font-extrabold">
+                  <button
+                    onClick={() => setDraftSort('number')}
+                    className={`py-1.5 rounded-lg flex items-center justify-center gap-1 cursor-pointer ${
+                      draftSort === 'number' ? 'bg-white text-red-800 shadow' : 'text-slate-600'
+                    }`}
+                  >
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    Per N° di lotto
+                  </button>
+                  <button
+                    onClick={() => setDraftSort('upload')}
+                    className={`py-1.5 rounded-lg flex items-center justify-center gap-1 cursor-pointer ${
+                      draftSort === 'upload' ? 'bg-white text-red-800 shadow' : 'text-slate-600'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    Per caricamento
+                  </button>
+                </div>
+
+                <button
+                  onClick={() => startAuctionForItem(draftItemsSorted[0])}
+                  disabled={Boolean(activeItem)}
+                  className="w-full py-2.5 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-40 text-white text-sm font-extrabold flex items-center justify-center gap-1.5 shadow cursor-pointer"
+                >
+                  <Play className="w-4 h-4" />
+                  {activeItem
+                    ? 'Attendi la fine del regalo in asta'
+                    : `Manda in asta il prossimo: ${
+                        typeof draftItemsSorted[0]?.lotNumber === 'number'
+                          ? `N° ${draftItemsSorted[0].lotNumber} – `
+                          : ''
+                      }${draftItemsSorted[0]?.title}`}
+                </button>
+
+                {draftSort === 'number' && (
+                  <p className="text-[11px] text-slate-500">
+                    Usa le frecce per cambiare l'ordine di vendita, oppure tocca il numero per scriverlo a mano.
+                  </p>
+                )}
+              </div>
+            )}
+
             {draftItems.length === 0 ? (
               <p className="text-xs text-slate-500 bg-white p-4 rounded-2xl border border-slate-200 text-center">
                 Nessun regalo in coda. Carica qui sopra tutte le foto prima di iniziare!
               </p>
             ) : (
               <div className="space-y-2">
-                {draftItems.map((item) => (
+                {draftItemsSorted.map((item, idx) => (
                   <div
                     key={item.id}
-                    className="bg-white rounded-2xl p-2.5 border border-slate-200 flex items-center gap-3 shadow-xs"
+                    className="bg-white rounded-2xl p-2.5 border border-slate-200 flex items-center gap-2 shadow-xs"
                   >
-                    <img
-                      src={item.imageUrl}
-                      alt={item.title}
-                      className="w-14 h-14 rounded-xl object-cover shrink-0"
-                    />
+                    {draftSort === 'number' && (
+                      <div className="flex flex-col gap-0.5 shrink-0">
+                        <button
+                          onClick={() => moveDraftItem(idx, -1)}
+                          disabled={idx === 0}
+                          className="p-1 rounded-md bg-slate-50 border border-slate-200 disabled:opacity-30 cursor-pointer"
+                          title="Vendi prima"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => moveDraftItem(idx, 1)}
+                          disabled={idx === draftItemsSorted.length - 1}
+                          className="p-1 rounded-md bg-slate-50 border border-slate-200 disabled:opacity-30 cursor-pointer"
+                          title="Vendi dopo"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    <div className="relative shrink-0">
+                      <img
+                        src={item.imageUrl}
+                        alt={item.title}
+                        className="w-14 h-14 rounded-xl object-cover"
+                      />
+                      <button
+                        onClick={() => editLotNumber(item)}
+                        title="Cambia numero di lotto"
+                        className="absolute -top-1.5 -left-1.5 bg-slate-800 hover:bg-red-700 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full cursor-pointer"
+                      >
+                        N°{typeof item.lotNumber === 'number' ? item.lotNumber : '?'}
+                      </button>
+                    </div>
                     <div className="flex-1 min-w-0">
                       <p className="font-extrabold text-sm text-slate-900 truncate">
                         {item.title}
@@ -1367,14 +1993,18 @@ export default function App() {
                     <button
                       onClick={() => startAuctionForItem(item)}
                       disabled={Boolean(activeItem)}
-                      className="px-3 py-2 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-40 text-white text-xs font-extrabold flex items-center gap-1 cursor-pointer"
+                      title="Manda in asta"
+                      className="px-2.5 py-2 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-40 text-white text-xs font-extrabold flex items-center gap-1 cursor-pointer shrink-0"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      Manda in Asta
+                      Asta
                     </button>
                     <button
-                      onClick={() => deleteItem(item.id)}
-                      className="p-2 text-slate-400 hover:text-red-600"
+                      onClick={() => {
+                        if (window.confirm(`Eliminare "${item.title}"?`)) deleteItem(item.id);
+                      }}
+                      className="p-1.5 text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
+                      title="Elimina"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -1418,7 +2048,7 @@ export default function App() {
         </div>
       )}
 
-      {/* MODALE ACCESSO / REGISTRAZIONE UNICO AMMINISTRATORE */}
+      {/* MODALE ACCESSO / REGISTRAZIONE AMMINISTRATORI */}
       {showAdminModal && (
         <AdminModal
           auctionConfig={auctionConfig}
@@ -1463,13 +2093,13 @@ function AdminModal({
 
         <div className="flex items-center gap-2 text-red-800 font-extrabold text-lg">
           <ShieldCheck className="w-6 h-6" />
-          {isFirstAdminSetup ? 'Registra Amministratore Unico' : 'Accesso Battitore'}
+          {isFirstAdminSetup ? 'Registra Amministratore Principale' : 'Accesso Battitore'}
         </div>
 
         <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
           {isFirstAdminSetup
-            ? "Nessun amministratore è ancora registrato. Il primo che accede qui diventa l'UNICO Battitore dell'asta e blocca automaticamente le registrazioni per tutti gli altri."
-            : 'Posto amministratore già assegnato. Accedi con le credenziali del Battitore.'}
+            ? "Nessun amministratore è ancora registrato. Il primo che accede qui diventa l'Amministratore principale: solo lui (e le persone che nominerà dalla Cabina di Regia) potrà gestire l'asta."
+            : 'Accesso riservato al primo Amministratore e ai Battitori da lui nominati (se sei stato appena nominato, inserisci la tua email e scegli una password di almeno 6 caratteri).'}
         </p>
 
         {adminAuthError && (
