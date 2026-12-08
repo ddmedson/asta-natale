@@ -202,27 +202,6 @@ const timeAgo = (ms) => {
 const naturalCompare = (a, b) =>
   String(a || '').localeCompare(String(b || ''), 'it', { numeric: true, sensitivity: 'base' });
 
-const DEMO_ITEMS = [
-  {
-    title: 'Cesto Natalizio Artigianale Deluxe',
-    description: 'Panettone artigianale, prosecco DOCG, torrone morbido e specialità locali.',
-    basePrice: 10,
-    imageUrl: 'https://images.unsplash.com/photo-1512909006721-3d6018887383?auto=format&fit=crop&w=700&q=80'
-  },
-  {
-    title: 'Cena per 2 Persone in Agriturismo',
-    description: 'Menu degustazione completo offerto per la nostra raccolta di beneficenza.',
-    basePrice: 20,
-    imageUrl: 'https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&w=700&q=80'
-  },
-  {
-    title: 'Pacco Sorpresa di Babbo Natale',
-    description: 'Regalo misterioso impacchettato a mano... solo per i più coraggiosi!',
-    basePrice: 5,
-    imageUrl: 'https://images.unsplash.com/photo-1549465220-1a8b9238cd48?auto=format&fit=crop&w=700&q=80'
-  }
-];
-
 export default function App() {
   const [user, setUser] = useState(null);
   const [guestName, setGuestName] = useState(() => localStorage.getItem('asta_natale_nome') || '');
@@ -236,12 +215,12 @@ export default function App() {
   const [auctionConfig, setAuctionConfig] = useState({
     adminUid: null,
     adminEmail: null,
-    allowedAdminEmails: [],
+    secondAdminUid: null,
+    secondAdminEmail: null,
     timerSeconds: 5,
     charityName: 'Beneficenza di Natale',
     showFinalSummary: false
   });
-  const [coAdminEmailInput, setCoAdminEmailInput] = useState('');
   const [items, setItems] = useState([]);
   const [messages, setMessages] = useState([]);
 
@@ -253,11 +232,6 @@ export default function App() {
   const [adminAuthLoading, setAdminAuthLoading] = useState(false);
 
   // Form nuovo articolo (Regia)
-  const [newTitle, setNewTitle] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [newBasePrice, setNewBasePrice] = useState('5');
-  const [newImage, setNewImage] = useState('');
-  const [uploadingItem, setUploadingItem] = useState(false);
 
   // Caricamento multiplo foto (Regia)
   const [batchPhotos, setBatchPhotos] = useState([]); // [{ key, dataUrl, fileName, uploadIndex, title, basePrice }]
@@ -300,9 +274,7 @@ export default function App() {
     !user.isAnonymous &&
     (
       (auctionConfig.adminUid && user.uid === auctionConfig.adminUid) ||
-      (user.email &&
-        Array.isArray(auctionConfig.allowedAdminEmails) &&
-        auctionConfig.allowedAdminEmails.includes(user.email.toLowerCase()))
+      (auctionConfig.secondAdminUid && user.uid === auctionConfig.secondAdminUid)
     )
   );
 
@@ -366,7 +338,8 @@ export default function App() {
         setDoc(configRef, {
           adminUid: null,
           adminEmail: null,
-          allowedAdminEmails: [],
+          secondAdminUid: null,
+          secondAdminEmail: null,
           timerSeconds: 5,
           charityName: 'Raccolta Fondi di Natale',
           showFinalSummary: false
@@ -591,43 +564,38 @@ export default function App() {
   const claimOrVerifyAdmin = async (loggedUser) => {
     const configRef = doc(db, 'config', 'main');
     let allowed = false;
-    const emailLower = (loggedUser.email || '').toLowerCase();
 
     await runTransaction(db, async (transaction) => {
       const snap = await transaction.get(configRef);
       const data = snap.exists() ? snap.data() : {};
-      const invitedList = Array.isArray(data.allowedAdminEmails) ? data.allowedAdminEmails : [];
 
-      if (!data.adminUid) {
-        // Nessun amministratore registrato: il primo che entra diventa Admin principale
-        const updatedList = emailLower && !invitedList.includes(emailLower)
-          ? [...invitedList, emailLower]
-          : invitedList;
+      if (data.adminUid === loggedUser.uid || data.secondAdminUid === loggedUser.uid) {
+        allowed = true; // già amministratore
+      } else if (!data.adminUid) {
+        // Posto 1 libero: diventa amministratore principale
         transaction.set(
           configRef,
-          {
-            ...data,
-            adminUid: loggedUser.uid,
-            adminEmail: loggedUser.email || 'Amministratore',
-            allowedAdminEmails: updatedList
-          },
+          { adminUid: loggedUser.uid, adminEmail: loggedUser.email || 'Amministratore' },
           { merge: true }
         );
         allowed = true;
-      } else if (
-        data.adminUid === loggedUser.uid ||
-        (emailLower && invitedList.includes(emailLower))
-      ) {
+      } else if (!data.secondAdminUid) {
+        // Posto 2 libero: diventa il secondo (e ultimo) amministratore
+        transaction.set(
+          configRef,
+          { secondAdminUid: loggedUser.uid, secondAdminEmail: loggedUser.email || 'Secondo Battitore' },
+          { merge: true }
+        );
         allowed = true;
       } else {
-        allowed = false;
+        allowed = false; // entrambi i posti occupati
       }
     });
 
     if (!allowed) {
       await signOut(auth);
       await signInAnonymously(auth);
-      throw new Error('ACCESSO NEGATO: Questa email non è autorizzata come Battitore/Amministratore.');
+      throw new Error('ACCESSO NEGATO: I 2 posti da Battitore sono già occupati.');
     }
   };
 
@@ -638,12 +606,10 @@ export default function App() {
     try {
       let cred;
       const cleanEmail = adminEmailInput.trim().toLowerCase();
-      const isPreAuthorized =
-        Array.isArray(auctionConfig.allowedAdminEmails) &&
-        auctionConfig.allowedAdminEmails.includes(cleanEmail);
+      const hasFreeSlot = !auctionConfig.adminUid || !auctionConfig.secondAdminUid;
 
-      if (!auctionConfig.adminUid || isPreAuthorized) {
-        // Primo admin oppure secondo amministratore nominato: crea l'account al primo accesso o fai login
+      if (hasFreeSlot) {
+        // C'è ancora un posto libero: crea l'account al primo accesso oppure fai login
         try {
           cred = await createUserWithEmailAndPassword(auth, cleanEmail, adminPassInput);
         } catch (err) {
@@ -654,7 +620,7 @@ export default function App() {
           }
         }
       } else {
-        // Non in lista: consenti solo login se era già il primo admin
+        // Posti esauriti: solo login dei 2 amministratori già registrati
         cred = await signInWithEmailAndPassword(auth, cleanEmail, adminPassInput);
       }
 
@@ -873,64 +839,6 @@ export default function App() {
   };
 
   // --- AZIONI CABINA DI REGIA (SOLO ADMIN) ---
-  const handleImageSelect = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImage(file);
-      setNewImage(compressed);
-    } catch {
-      showAlert('Non sono riuscito a leggere questa foto. Prova con un\'altra.', { title: 'Foto non caricata', tone: 'error' });
-    }
-  };
-
-  const handleAddItem = async (e) => {
-    e.preventDefault();
-    if (!isAdmin || !newTitle.trim()) return;
-    setUploadingItem(true);
-    try {
-      const base = Math.max(1, Number(newBasePrice) || 1);
-      await addDoc(collection(db, 'items'), {
-        title: newTitle.trim(),
-        description: newDesc.trim(),
-        basePrice: base,
-        currentBid: base,
-        imageUrl:
-          newImage ||
-          'https://images.unsplash.com/photo-1513885535751-8b9238bd345a?auto=format&fit=crop&w=700&q=80',
-        status: 'draft', // Nascosto a tutti finché l'admin non lo manda in asta
-        highestBidderName: null,
-        bidCount: 0,
-        expiresAtMs: null,
-        lotNumber: nextLotNumber,
-        createdAt: Date.now()
-      });
-      setNewTitle('');
-      setNewDesc('');
-      setNewBasePrice('5');
-      setNewImage('');
-    } finally {
-      setUploadingItem(false);
-    }
-  };
-
-  const loadDemoItems = async () => {
-    if (!isAdmin) return;
-    let n = nextLotNumber;
-    for (const item of DEMO_ITEMS) {
-      await addDoc(collection(db, 'items'), {
-        ...item,
-        currentBid: item.basePrice,
-        status: 'draft',
-        highestBidderName: null,
-        bidCount: 0,
-        expiresAtMs: null,
-        lotNumber: n++,
-        createdAt: Date.now() + Math.random()
-      });
-    }
-  };
-
   // --- CARICAMENTO MULTIPLO FOTO ---
   const handleBatchSelect = async (e) => {
     const files = Array.from(e.target.files || []);
@@ -1138,44 +1046,15 @@ export default function App() {
     await updateDoc(doc(db, 'config', 'main'), { timerSeconds: sec });
   };
 
-  const handleAddCoAdmin = async (e) => {
-    e.preventDefault();
-    if (!isAdmin) return;
-    const clean = coAdminEmailInput.trim().toLowerCase();
-    if (!clean || !clean.includes('@')) return;
-    const currentList = Array.isArray(auctionConfig.allowedAdminEmails)
-      ? auctionConfig.allowedAdminEmails
-      : [];
-    if (!currentList.includes(clean)) {
-      await updateDoc(doc(db, 'config', 'main'), {
-        allowedAdminEmails: [...currentList, clean]
-      });
-    }
-    setCoAdminEmailInput('');
-  };
-
-  const handleRemoveCoAdmin = async (emailToRemove) => {
-    if (!isAdmin) return;
-    if (emailToRemove === (user?.email || '').toLowerCase()) {
-      showAlert('Non puoi rimuovere te stesso mentre sei collegato.', { title: 'Operazione non possibile', tone: 'warning' });
-      return;
-    }
-    if (emailToRemove === (auctionConfig.adminEmail || '').toLowerCase()) {
-      showAlert("L'amministratore principale non può essere rimosso.", { title: 'Operazione non possibile', tone: 'warning' });
-      return;
-    }
-    const okRemove = await showConfirm(`${emailToRemove} non potrà più entrare nella Cabina di Regia.`, {
-      title: 'Togliere i permessi?',
-      tone: 'danger',
-      confirmLabel: 'Togli permessi'
-    });
-    if (!okRemove) return;
-    const currentList = Array.isArray(auctionConfig.allowedAdminEmails)
-      ? auctionConfig.allowedAdminEmails
-      : [];
-    await updateDoc(doc(db, 'config', 'main'), {
-      allowedAdminEmails: currentList.filter((em) => em !== emailToRemove)
-    });
+  // Solo l'amministratore principale può liberare il secondo posto (es. si è registrata la persona sbagliata)
+  const handleFreeSecondSlot = async () => {
+    if (!isAdmin || user?.uid !== auctionConfig.adminUid) return;
+    const ok = await showConfirm(
+      `${auctionConfig.secondAdminEmail || 'Il secondo Battitore'} non potrà più gestire l'asta. Il posto tornerà libero per una nuova registrazione.`,
+      { title: 'Liberare il secondo posto?', tone: 'danger', confirmLabel: 'Libera posto' }
+    );
+    if (!ok) return;
+    await updateDoc(doc(db, 'config', 'main'), { secondAdminUid: null, secondAdminEmail: null });
   };
 
   // --- SVUOTA CHAT (SOLO ADMIN) ---
@@ -1834,59 +1713,39 @@ export default function App() {
             </div>
           </div>
 
-          {/* GESTIONE AMMINISTRATORI / NOMINA UN ALTRO BATTITORE */}
-          <div className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs space-y-2.5">
+          {/* I 2 POSTI DA AMMINISTRATORE */}
+          <div className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs space-y-2">
             <label className="block text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
-              <UserPlus className="w-4 h-4 text-emerald-600" />
-              Nomina un altro Amministratore / Battitore
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              Battitori (massimo 2)
             </label>
-            <p className="text-[11px] text-slate-500 leading-snug">
-              Inserisci l'email della persona che gestirà l'asta: potrà cliccare sul lucchetto 🔒 ed entrare con la sua email (scegliendo la sua password al primo accesso o usando Google).
-            </p>
-            <form onSubmit={handleAddCoAdmin} className="flex gap-1.5">
-              <input
-                type="email"
-                required
-                placeholder="email.battitore@gmail.com"
-                value={coAdminEmailInput}
-                onChange={(e) => setCoAdminEmailInput(e.target.value)}
-                className="flex-1 text-xs px-3 py-2 rounded-xl border border-slate-300"
-              />
-              <button
-                type="submit"
-                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs cursor-pointer"
-              >
-                Autorizza
-              </button>
-            </form>
-
-            {Array.isArray(auctionConfig.allowedAdminEmails) &&
-              auctionConfig.allowedAdminEmails.length > 0 && (
-                <div className="pt-1 flex flex-wrap gap-1.5">
-                  {auctionConfig.allowedAdminEmails.map((em) => (
-                    <span
-                      key={em}
-                      className="inline-flex items-center gap-1.5 bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold px-2.5 py-1 rounded-full"
+            <div className="flex items-center gap-2 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+              <Crown className="w-4 h-4 text-amber-500 shrink-0" />
+              <span className="font-bold text-slate-800 truncate">{auctionConfig.adminEmail || '—'}</span>
+              <span className="ml-auto text-[10px] text-slate-400 font-bold shrink-0">Principale</span>
+            </div>
+            <div className="flex items-center gap-2 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+              <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+              {auctionConfig.secondAdminUid ? (
+                <>
+                  <span className="font-bold text-slate-800 truncate">{auctionConfig.secondAdminEmail}</span>
+                  {user?.uid === auctionConfig.adminUid ? (
+                    <button
+                      onClick={handleFreeSecondSlot}
+                      className="ml-auto text-[11px] font-extrabold text-red-600 hover:text-red-800 shrink-0 cursor-pointer"
                     >
-                      {em === (auctionConfig.adminEmail || '').toLowerCase() && (
-                        <Crown className="w-3 h-3 text-amber-500" title="Amministratore principale" />
-                      )}
-                      {em}
-                      {em !== (user?.email || '').toLowerCase() &&
-                        em !== (auctionConfig.adminEmail || '').toLowerCase() && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveCoAdmin(em)}
-                          className="text-red-500 hover:text-red-700 font-black cursor-pointer"
-                          title="Rimuovi permesso"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                </div>
+                      Libera posto
+                    </button>
+                  ) : (
+                    <span className="ml-auto text-[10px] text-slate-400 font-bold shrink-0">Secondo</span>
+                  )}
+                </>
+              ) : (
+                <span className="text-slate-500">
+                  Posto libero: il primo che tocca 🔒 Battitore e si registra diventa il secondo amministratore.
+                </span>
               )}
+            </div>
           </div>
 
           {/* SELETTORE DURATA TIMER */}
@@ -1937,10 +1796,10 @@ export default function App() {
           <div className="bg-white rounded-2xl p-4 border-2 border-emerald-300 shadow-xs space-y-3">
             <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-1.5">
               <Images className="w-4 h-4 text-emerald-600" />
-              Carica Tante Foto Insieme
+              Carica Foto Oggetti dell'Asta
             </h3>
             <p className="text-[11px] text-slate-500 leading-snug">
-              Seleziona tutte le foto dalla galleria: ogni foto diventa un regalo nascosto con il suo
+              Seleziona una o più foto dalla galleria: ogni foto diventa un oggetto nascosto con il suo
               numero di lotto. Prima di salvare puoi riordinarle, dare un nome e cambiare la base d'asta.
             </p>
 
@@ -2094,93 +1953,6 @@ export default function App() {
               </>
             )}
           </div>
-
-          {/* CARICA NUOVO ARTICOLO (NASCOSTO AGLI INVITATI) */}
-          <form
-            onSubmit={handleAddItem}
-            className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-1.5">
-                <Plus className="w-4 h-4 text-emerald-600" />
-                Carica un Solo Regalo (Nascosto)
-              </h3>
-              {items.length === 0 && (
-                <button
-                  type="button"
-                  onClick={loadDemoItems}
-                  className="text-[11px] font-bold text-emerald-700 underline"
-                >
-                  + Carica 3 regali di prova
-                </button>
-              )}
-            </div>
-
-            <input
-              type="text"
-              required
-              placeholder="Nome del regalo (es. Panettone Artigianale)"
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              className="w-full text-sm px-3 py-2.5 rounded-xl border border-slate-300"
-            />
-
-            <input
-              type="text"
-              placeholder="Breve descrizione (opzionale)"
-              value={newDesc}
-              onChange={(e) => setNewDesc(e.target.value)}
-              className="w-full text-sm px-3 py-2 rounded-xl border border-slate-300"
-            />
-
-            <div className="flex gap-2 items-center">
-              <div className="w-1/2">
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                  Base d'asta (€)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={newBasePrice}
-                  onChange={(e) => setNewBasePrice(e.target.value)}
-                  className="w-full text-sm px-3 py-2 rounded-xl border border-slate-300 font-bold"
-                />
-              </div>
-
-              <div className="w-1/2">
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                  Foto Regalo
-                </label>
-                <label className="flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl border border-dashed border-emerald-500 bg-emerald-50 text-emerald-800 text-xs font-bold cursor-pointer">
-                  <ImageIcon className="w-4 h-4" />
-                  {newImage ? 'Foto Pronta ✅' : 'Scatta / Scegli'}
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleImageSelect}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-            </div>
-
-            {newImage && (
-              <img
-                src={newImage}
-                alt="Anteprima"
-                className="w-20 h-20 rounded-xl object-cover border border-slate-300"
-              />
-            )}
-
-            <button
-              type="submit"
-              disabled={uploadingItem}
-              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow"
-            >
-              Salva nella Lista Nascosta 📥
-            </button>
-          </form>
 
           {/* LISTA ARTICOLI NASCOSTI PRONTI DA MANDARE IN ASTA */}
           <div>
@@ -2640,6 +2412,7 @@ function AdminModal({
   onClose
 }) {
   const isFirstAdminSetup = !auctionConfig?.adminUid;
+  const isSecondSlotFree = Boolean(auctionConfig?.adminUid) && !auctionConfig?.secondAdminUid;
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-xs z-50 flex items-center justify-center p-4">
@@ -2653,13 +2426,19 @@ function AdminModal({
 
         <div className="flex items-center gap-2 text-red-800 font-extrabold text-lg">
           <ShieldCheck className="w-6 h-6" />
-          {isFirstAdminSetup ? 'Registra Amministratore Principale' : 'Accesso Battitore'}
+          {isFirstAdminSetup
+            ? 'Registra Battitore principale'
+            : isSecondSlotFree
+            ? 'Registra il secondo Battitore'
+            : 'Accesso Battitore'}
         </div>
 
         <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
           {isFirstAdminSetup
-            ? "Nessun amministratore è ancora registrato. Il primo che accede qui diventa l'Amministratore principale: solo lui (e le persone che nominerà dalla Cabina di Regia) potrà gestire l'asta."
-            : 'Accesso riservato al primo Amministratore e ai Battitori da lui nominati (se sei stato appena nominato, inserisci la tua email e scegli una password di almeno 6 caratteri).'}
+            ? 'Nessun Battitore registrato. Il primo che si registra diventa il Battitore principale (i posti sono 2).'
+            : isSecondSlotFree
+            ? "È rimasto 1 posto da Battitore: registrati con email e password (min. 6 caratteri) o con Google e diventi il secondo amministratore. Dopo di te l'accesso si chiude."
+            : 'I 2 posti da Battitore sono occupati. Accedi con le tue credenziali.'}
         </p>
 
         {adminAuthError && (
@@ -2693,8 +2472,8 @@ function AdminModal({
           >
             {adminAuthLoading
               ? 'Verifica in corso...'
-              : isFirstAdminSetup
-              ? 'Registra e Blocca Posto Admin 🔒'
+              : isFirstAdminSetup || isSecondSlotFree
+              ? 'Registrati come Battitore 🔒'
               : 'Entra in Cabina di Regia'}
           </button>
         </form>
@@ -2712,7 +2491,7 @@ function AdminModal({
           className="w-full py-2.5 rounded-xl border-2 border-slate-200 hover:bg-slate-50 font-bold text-xs text-slate-700 flex items-center justify-center gap-2 cursor-pointer"
         >
           <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-          {isFirstAdminSetup ? 'Registrati con Google (1 clic)' : 'Accedi con Google'}
+          {isFirstAdminSetup || isSecondSlotFree ? 'Registrati con Google (1 clic)' : 'Accedi con Google'}
         </button>
       </div>
     </div>
