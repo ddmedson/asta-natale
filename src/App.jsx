@@ -59,7 +59,9 @@ import {
   ListOrdered,
   Crown,
   AlertTriangle,
-  Info
+  Info,
+  Users,
+  AtSign
 } from 'lucide-react';
 
 // --- CONFIGURAZIONE FIREBASE DELL'UTENTE ---
@@ -167,6 +169,35 @@ const deleteWholeCollection = async (collectionName) => {
   return docs.length;
 };
 
+// --- PARTECIPANTI E MENZIONI @ ---
+const ONLINE_WINDOW_MS = 75 * 1000; // collegato se si è fatto vivo negli ultimi 75 secondi
+const HEARTBEAT_MS = 25 * 1000;
+const EVERYONE_TAG = 'tutti';
+
+const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Restituisce i nomi (in minuscolo) menzionati con @ in un testo
+const findMentions = (text, names) => {
+  const lower = ` ${String(text || '').toLowerCase()} `;
+  const found = new Set();
+  [...names, EVERYONE_TAG].forEach((n) => {
+    const name = String(n || '').trim().toLowerCase();
+    if (!name) return;
+    const re = new RegExp(`@${escapeRegExp(name)}(?=[\\s.,!?;:)]|$)`, 'i');
+    if (re.test(lower)) found.add(name);
+  });
+  return [...found];
+};
+
+const timeAgo = (ms) => {
+  if (!ms) return '';
+  const min = Math.floor((Date.now() - ms) / 60000);
+  if (min < 1) return 'poco fa';
+  if (min < 60) return `${min} min fa`;
+  const h = Math.floor(min / 60);
+  return h === 1 ? "un'ora fa" : `${h} ore fa`;
+};
+
 // Ordinamento "naturale" dei nomi file (IMG_2 prima di IMG_10)
 const naturalCompare = (a, b) =>
   String(a || '').localeCompare(String(b || ''), 'it', { numeric: true, sensitivity: 'base' });
@@ -247,6 +278,13 @@ export default function App() {
 
   // Puntate e chat
   const [chatText, setChatText] = useState('');
+  const [participants, setParticipants] = useState([]);
+  const [showParticipants, setShowParticipants] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState(null); // { start, text } mentre si scrive @...
+  const [nowTick, setNowTick] = useState(Date.now());
+  const chatInputRef = useRef(null);
+  const guestNameRef = useRef(guestName);
+  const firstMsgSnapshotRef = useRef(true);
   const [customBid, setCustomBid] = useState('');
   const [biddingBusy, setBiddingBusy] = useState(false);
 
@@ -344,24 +382,100 @@ export default function App() {
 
     // Prende gli ULTIMI 150 messaggi (prima venivano presi i primi 150 e i nuovi sparivano)
     const msgQuery = query(collection(db, 'messages'), orderBy('createdAtMs', 'desc'), limit(150));
+    firstMsgSnapshotRef.current = true;
     const unsubMsgs = onSnapshot(msgQuery, (snap) => {
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() })).reverse();
       setMessages(list);
+
+      // Avviso quando qualcuno mi menziona con @ (solo per i messaggi nuovi)
+      if (!firstMsgSnapshotRef.current) {
+        const myName = (guestNameRef.current || '').trim().toLowerCase();
+        snap.docChanges().forEach((change) => {
+          if (change.type !== 'added') return;
+          const m = change.doc.data();
+          if (!myName || m.senderUid === auth.currentUser?.uid) return;
+          const mentions = Array.isArray(m.mentions) ? m.mentions : [];
+          if (mentions.includes(myName) || mentions.includes(EVERYONE_TAG)) {
+            setMentionAlertRef.current?.(m.senderName);
+          }
+        });
+      }
+      firstMsgSnapshotRef.current = false;
+
       setTimeout(() => {
         chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
       }, 80);
+    });
+
+    const unsubParticipants = onSnapshot(collection(db, 'participants'), (snap) => {
+      setParticipants(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     });
 
     return () => {
       unsubConfig();
       unsubItems();
       unsubMsgs();
+      unsubParticipants();
     };
   }, [user]);
+
+  useEffect(() => {
+    guestNameRef.current = guestName;
+  }, [guestName]);
+
+  // Segnala la mia presenza ogni 25 secondi (così gli altri vedono chi è collegato)
+  useEffect(() => {
+    if (!user || !hasJoined || !guestName) return;
+    const ping = () =>
+      setDoc(
+        doc(db, 'participants', user.uid),
+        { name: guestName, lastSeenMs: Date.now(), isAdmin },
+        { merge: true }
+      ).catch(() => {});
+    ping();
+    const interval = setInterval(ping, HEARTBEAT_MS);
+    const onVisible = () => document.visibilityState === 'visible' && ping();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [user, hasJoined, guestName, isAdmin]);
+
+  // Aggiorna ogni 15s lo stato "collegato / non collegato"
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, []);
 
   const activeItem = items.find((i) => i.status === 'active') || null;
   const soldItems = items.filter((i) => i.status === 'sold');
   const draftItems = items.filter((i) => i.status === 'draft');
+
+  // Partecipanti: prima i collegati, poi gli altri; un nome compare una volta sola
+  const participantsList = (() => {
+    const byName = new Map();
+    participants.forEach((p) => {
+      const name = String(p.name || '').trim();
+      if (!name) return;
+      const key = name.toLowerCase();
+      const prev = byName.get(key);
+      if (!prev || (p.lastSeenMs || 0) > (prev.lastSeenMs || 0)) {
+        byName.set(key, { ...p, name, isAdmin: Boolean(p.isAdmin || prev?.isAdmin) });
+      } else if (p.isAdmin) {
+        prev.isAdmin = true;
+      }
+    });
+    return [...byName.values()]
+      .map((p) => ({ ...p, online: nowTick - (p.lastSeenMs || 0) < ONLINE_WINDOW_MS }))
+      .sort(
+        (a, b) =>
+          Number(b.online) - Number(a.online) ||
+          a.name.localeCompare(b.name, 'it', { sensitivity: 'base' })
+      );
+  })();
+  const onlineCount = participantsList.filter((p) => p.online).length;
+  const participantNames = participantsList.map((p) => p.name);
 
   // Numerazione lotti
   const maxLotNumber = items.reduce(
@@ -660,14 +774,102 @@ export default function App() {
     const txt = chatText.trim();
     if (!txt || !guestName) return;
     setChatText('');
+    setMentionQuery(null);
     await addDoc(collection(db, 'messages'), {
       type: 'chat',
       text: txt,
+      mentions: findMentions(txt, participantNames),
       senderName: guestName,
       senderUid: user?.uid || '',
       isAdminSender: isAdmin,
       createdAtMs: Date.now()
     });
+  };
+
+  // --- MENZIONI @ IN CHAT ---
+  const setMentionAlertRef = useRef(null);
+  setMentionAlertRef.current = (senderName) => {
+    playSound('win', soundEnabled);
+    showToast(`🔔 ${senderName || 'Qualcuno'} ti ha menzionato in chat`, 'info');
+  };
+
+  const handleChatChange = (e) => {
+    const value = e.target.value;
+    setChatText(value);
+    const caret = e.target.selectionStart ?? value.length;
+    const before = value.slice(0, caret);
+    const at = before.lastIndexOf('@');
+    if (at === -1 || (at > 0 && !/\s/.test(before[at - 1]))) {
+      setMentionQuery(null);
+      return;
+    }
+    const typed = before.slice(at + 1);
+    if (typed.length > 25 || typed.includes('\n')) {
+      setMentionQuery(null);
+      return;
+    }
+    setMentionQuery({ start: at, end: caret, text: typed });
+  };
+
+  const insertMention = (name) => {
+    const tag = `@${name} `;
+    let next;
+    let caretPos;
+    if (mentionQuery) {
+      next = chatText.slice(0, mentionQuery.start) + tag + chatText.slice(mentionQuery.end);
+      caretPos = mentionQuery.start + tag.length;
+    } else {
+      const sep = chatText && !chatText.endsWith(' ') ? ' ' : '';
+      next = chatText + sep + tag;
+      caretPos = next.length;
+    }
+    setChatText(next);
+    setMentionQuery(null);
+    setTimeout(() => {
+      const el = chatInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(caretPos, caretPos);
+      }
+    }, 30);
+  };
+
+  const mentionSuggestions = mentionQuery
+    ? [
+        ...(EVERYONE_TAG.startsWith(mentionQuery.text.toLowerCase())
+          ? [{ name: EVERYONE_TAG, everyone: true, online: true }]
+          : []),
+        ...participantsList.filter(
+          (p) =>
+            p.name.toLowerCase() !== (guestName || '').toLowerCase() &&
+            p.name.toLowerCase().includes(mentionQuery.text.toLowerCase())
+        )
+      ].slice(0, 6)
+    : [];
+
+  // Evidenzia le @menzioni dentro un messaggio
+  const renderWithMentions = (text) => {
+    const names = [...participantNames, EVERYONE_TAG].filter(Boolean).sort((a, b) => b.length - a.length);
+    if (names.length === 0 || !String(text).includes('@')) return text;
+    const re = new RegExp(`(@(?:${names.map(escapeRegExp).join('|')}))(?=[\\s.,!?;:)]|$)`, 'gi');
+    const myName = (guestName || '').toLowerCase();
+    return String(text)
+      .split(re)
+      .map((part, i) => {
+        if (i % 2 === 0) return part;
+        const who = part.slice(1).toLowerCase();
+        const isMine = who === myName || who === EVERYONE_TAG;
+        return (
+          <span
+            key={i}
+            className={`font-extrabold rounded px-0.5 ${
+              isMine ? 'bg-amber-200 text-amber-900' : 'text-sky-700'
+            }`}
+          >
+            {part}
+          </span>
+        );
+      });
   };
 
   // --- AZIONI CABINA DI REGIA (SOLO ADMIN) ---
@@ -1150,6 +1352,15 @@ export default function App() {
 
           <div className="flex items-center gap-1.5">
             <button
+              onClick={() => setShowParticipants(true)}
+              title="Partecipanti"
+              className="bg-white/10 hover:bg-white/20 px-2 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1 relative"
+            >
+              <Users className="w-4 h-4" />
+              {onlineCount}
+              <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-red-700" />
+            </button>
+            <button
               onClick={shareInviteWhatsApp}
               title="Invita su WhatsApp"
               className="bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 shadow"
@@ -1417,13 +1628,19 @@ export default function App() {
                 );
               }
 
-              const isMe = m.senderName === guestName;
+              const isMe = m.senderUid ? m.senderUid === user?.uid : m.senderName === guestName;
+              const mentionsMe =
+                !isMe &&
+                Array.isArray(m.mentions) &&
+                (m.mentions.includes((guestName || '').toLowerCase()) || m.mentions.includes(EVERYONE_TAG));
               return (
                 <div key={m.id} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
                   <div
                     className={`max-w-[80%] rounded-2xl px-3 py-1.5 shadow-xs text-sm ${
                       isMe
                         ? 'bg-[#d9fdd3] text-slate-900 rounded-tr-none'
+                        : mentionsMe
+                        ? 'bg-amber-50 text-slate-900 rounded-tl-none ring-2 ring-amber-300'
                         : 'bg-white text-slate-900 rounded-tl-none'
                     }`}
                   >
@@ -1437,7 +1654,7 @@ export default function App() {
                         )}
                       </div>
                     )}
-                    <p className="leading-snug break-words">{m.text}</p>
+                    <p className="leading-snug break-words">{renderWithMentions(m.text)}</p>
                   </div>
                 </div>
               );
@@ -1446,16 +1663,57 @@ export default function App() {
           </div>
 
           {/* BARRA SCRITTURA MESSAGGIO */}
+          {mentionSuggestions.length > 0 && (
+            <div className="bg-white border-t border-slate-200 shadow-[0_-6px_16px_rgba(0,0,0,0.08)] max-h-56 overflow-y-auto shrink-0 app-slide-down">
+              {mentionSuggestions.map((p) => (
+                <button
+                  key={p.name}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => insertMention(p.name)}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-slate-50 text-left cursor-pointer"
+                >
+                  <Avatar name={p.everyone ? '👥' : p.name} online={p.online} everyone={p.everyone} />
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold text-slate-900 truncate">
+                      {p.everyone ? '@tutti' : p.name}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {p.everyone ? 'Avvisa tutti i partecipanti' : p.online ? 'Collegato ora' : `Visto ${timeAgo(p.lastSeenMs)}`}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
           <form
             onSubmit={handleSendMessage}
             className="bg-slate-100 p-2 border-t border-slate-200 flex items-center gap-2 shrink-0"
           >
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const sep = chatText && !chatText.endsWith(' ') ? ' ' : '';
+                const next = chatText + sep + '@';
+                setChatText(next);
+                setMentionQuery({ start: next.length - 1, end: next.length, text: '' });
+                setTimeout(() => chatInputRef.current?.focus(), 30);
+              }}
+              title="Menziona qualcuno"
+              className="w-10 h-10 rounded-full bg-white border border-slate-300 text-slate-600 hover:text-emerald-700 flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <AtSign className="w-4 h-4" />
+            </button>
             <input
+              ref={chatInputRef}
               type="text"
-              placeholder="Scrivi un messaggio in chat..."
+              placeholder="Scrivi un messaggio... (@ per menzionare)"
               value={chatText}
-              onChange={(e) => setChatText(e.target.value)}
-              className="flex-1 bg-white rounded-full px-4 py-2.5 text-sm border border-slate-300 focus:outline-none focus:border-emerald-600"
+              onChange={handleChatChange}
+              onBlur={() => setTimeout(() => setMentionQuery(null), 150)}
+              className="flex-1 min-w-0 bg-white rounded-full px-4 py-2.5 text-sm border border-slate-300 focus:outline-none focus:border-emerald-600"
             />
             <button
               type="submit"
@@ -2107,8 +2365,157 @@ export default function App() {
           onClose={() => setShowAdminModal(false)}
         />
       )}
+      {showParticipants && (
+        <ParticipantsSheet
+          list={participantsList}
+          onlineCount={onlineCount}
+          myName={guestName}
+          onClose={() => setShowParticipants(false)}
+          onMention={(name) => {
+            setShowParticipants(false);
+            setActiveTab('live');
+            setMentionQuery(null);
+            setTimeout(() => {
+              setChatText((prev) => {
+                const sep = prev && !prev.endsWith(' ') ? ' ' : '';
+                return `${prev}${sep}@${name} `;
+              });
+              chatInputRef.current?.focus();
+            }, 60);
+          }}
+        />
+      )}
       <AppDialog dialog={dialog} onClose={closeDialog} />
       <AppToast toast={toast} />
+    </div>
+  );
+}
+
+// ============================================================================
+// PARTECIPANTI
+// ============================================================================
+function Avatar({ name, online, everyone }) {
+  const palette = ['bg-red-500', 'bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-violet-500', 'bg-pink-500', 'bg-teal-500'];
+  const color = everyone
+    ? 'bg-slate-700'
+    : palette[[...String(name)].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % palette.length];
+  const initials = everyone
+    ? '👥'
+    : String(name)
+        .trim()
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((w) => w[0]?.toUpperCase() || '')
+        .join('');
+  return (
+    <div className="relative shrink-0">
+      <div className={`w-9 h-9 rounded-full ${color} text-white flex items-center justify-center text-xs font-black`}>
+        {initials}
+      </div>
+      {!everyone && (
+        <span
+          className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
+            online ? 'bg-emerald-500' : 'bg-slate-300'
+          }`}
+        />
+      )}
+    </div>
+  );
+}
+
+function ParticipantsSheet({ list, onlineCount, myName, onClose, onMention }) {
+  const [search, setSearch] = useState('');
+  const filtered = list.filter((p) => p.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const online = filtered.filter((p) => p.online);
+  const offline = filtered.filter((p) => !p.online);
+  const me = (myName || '').toLowerCase();
+
+  const Row = (p) => (
+    <div key={p.name} className="flex items-center gap-3 px-4 py-2.5">
+      <Avatar name={p.name} online={p.online} />
+      <div className="flex-1 min-w-0">
+        <p className="text-sm font-extrabold text-slate-900 truncate flex items-center gap-1.5">
+          {p.name}
+          {p.name.toLowerCase() === me && <span className="text-[10px] text-slate-400 font-bold">(tu)</span>}
+          {p.isAdmin && (
+            <span className="bg-red-700 text-white text-[9px] px-1.5 py-0.5 rounded-full">Battitore</span>
+          )}
+        </p>
+        <p className="text-[11px] text-slate-500">
+          {p.online ? 'Collegato ora' : `Visto ${timeAgo(p.lastSeenMs)}`}
+        </p>
+      </div>
+      {p.name.toLowerCase() !== me && (
+        <button
+          onClick={() => onMention(p.name)}
+          className="text-xs font-extrabold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 rounded-full flex items-center gap-1 cursor-pointer"
+        >
+          <AtSign className="w-3.5 h-3.5" />
+          Menziona
+        </button>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-end sm:items-center justify-center app-fade-in"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[85dvh] flex flex-col app-pop-in"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="pt-2.5 flex justify-center sm:hidden">
+          <div className="w-10 h-1.5 rounded-full bg-slate-300" />
+        </div>
+        <div className="px-4 pt-3 pb-3 border-b border-slate-100">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                <Users className="w-5 h-5 text-red-700" />
+                Partecipanti
+              </h3>
+              <p className="text-xs text-slate-500 font-semibold">
+                <span className="text-emerald-600 font-extrabold">{onlineCount} collegati</span> • {list.length} in totale
+              </p>
+            </div>
+            <button onClick={onClose} className="p-2 rounded-full bg-slate-100 text-slate-500 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {list.length > 6 && (
+            <input
+              type="text"
+              placeholder="Cerca un nome..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="mt-3 w-full text-sm px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:outline-none focus:border-emerald-500"
+            />
+          )}
+        </div>
+        <div className="overflow-y-auto pb-4">
+          {online.length > 0 && (
+            <>
+              <p className="px-4 pt-3 pb-1 text-[11px] font-extrabold uppercase tracking-wider text-emerald-700">
+                🟢 Collegati ora ({online.length})
+              </p>
+              {online.map(Row)}
+            </>
+          )}
+          {offline.length > 0 && (
+            <>
+              <p className="px-4 pt-3 pb-1 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                Non collegati ({offline.length})
+              </p>
+              {offline.map(Row)}
+            </>
+          )}
+          {filtered.length === 0 && (
+            <p className="text-center text-sm text-slate-500 py-8">Nessun partecipante trovato.</p>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
